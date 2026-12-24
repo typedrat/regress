@@ -211,6 +211,20 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
         true
     }
 
+    /// Charge a walk over `units` code units of the input to the budget.
+    ///
+    /// This is called during forward progress, to catch cases where an
+    /// expensive walk would repeat itself at every iteration.
+    #[inline(always)]
+    fn charge_walk(&mut self, units: usize) {
+        // The exchange rate between walk units and backtrack steps is
+        // empirically determined.
+        const WALK_UNITS_PER_STEP: usize = 8;
+
+        let cost = units / WALK_UNITS_PER_STEP;
+        self.budget = self.budget.saturating_sub(cost as u64);
+    }
+
     #[inline(always)]
     fn pop_backtrack(&mut self) {
         // Note we never pop the last instruction so this will never be empty.
@@ -293,6 +307,7 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
         ip: IP,
         entering: bool,
     ) -> Option<IP> {
+        self.budget = self.budget.saturating_sub(1);
         let loop_data = self.s.loops.mat(loop_fields.loop_id as usize);
         let iteration = if entering { 0 } else { loop_data.iters };
 
@@ -363,17 +378,22 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
     #[inline(always)]
     fn run_scm_loop_impl<Dir: Direction, Scm: SingleCharMatcher<Input, Dir>>(
         input: &Input,
-        mut pos: Input::Position,
+        from: &mut Input::Position,
         min: usize,
         max: usize,
         dir: Dir,
         matcher: Scm,
     ) -> Option<(Input::Position, Input::Position)> {
         debug_assert!(min <= max, "min should be <= max");
+
+        let mut pos = *from;
+
         // Drive the iteration min times.
         // That tells us the min position.
         for _ in 0..min {
+            let saved = pos;
             if !matcher.matches(input, dir, &mut pos) {
+                *from = saved;
                 return None;
             }
         }
@@ -400,7 +420,7 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
     fn with_scm_loop_inline<Dir: Direction>(
         re: &CompiledRegex,
         input: &Input,
-        pos: Input::Position,
+        pos: &mut Input::Position,
         min: usize,
         max: usize,
         dir: Dir,
@@ -491,7 +511,7 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
     fn with_scm_loop_impl<Dir: Direction>(
         re: &CompiledRegex,
         input: &Input,
-        pos: Input::Position,
+        pos: &mut Input::Position,
         min: usize,
         max: usize,
         dir: Dir,
@@ -523,8 +543,16 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
         // goes in chunks so that each entry's count fits.
         let mut left = max - min;
         let mut n = left.min(LOOP1CHAR_CHUNK_ITERS);
-        let (mut start, mut end) =
-            Self::with_scm_loop_impl(self.re, input, pos, min, min + n, dir, ip)?;
+
+        let mut reached = pos;
+        let Some((mut start, mut end)) =
+            Self::with_scm_loop_impl(self.re, input, &mut reached, min, min + n, dir, ip)
+        else {
+            self.charge_walk(distance::<Dir, _>(pos, reached));
+            return None;
+        };
+        self.charge_walk(distance::<Dir, _>(pos, end));
+
         loop {
             let span = distance::<Dir, _>(start, end);
             debug_assert!(span <= 4 * LOOP1CHAR_CHUNK_ITERS, "Chunk too long");
@@ -544,7 +572,8 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
             core::hint::cold_path();
             n = left.min(LOOP1CHAR_CHUNK_ITERS);
             start = end;
-            (_, end) = Self::with_scm_loop_impl(self.re, input, start, 0, n, dir, ip)?;
+            (_, end) = Self::with_scm_loop_impl(self.re, input, &mut start, 0, n, dir, ip)?;
+            self.charge_walk(distance::<Dir, _>(start, end));
         }
     }
 
@@ -563,7 +592,15 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
         max: usize,
         ip: IP,
     ) -> Option<Input::Position> {
-        let (min_pos, _) = Self::with_scm_loop_impl(self.re, input, pos, min, min, dir, ip)?;
+        let mut reached = pos;
+        let Some((min_pos, _)) =
+            Self::with_scm_loop_impl(self.re, input, &mut reached, min, min, dir, ip)
+        else {
+            self.charge_walk(distance::<Dir, _>(pos, reached));
+            return None;
+        };
+        self.charge_walk(distance::<Dir, _>(pos, min_pos));
+
         if min < max {
             // Count the iterations the quantifier still allows, or 0 if it is
             // unbounded. The optimizer keeps bounded counts within a u32.
@@ -778,9 +815,15 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
                     // stopping point exists either.
                     let loop_ip = *self.loop1char_ips.iat(*id as usize) as IP;
                     // With constant counts, this inlines to a single match.
-                    let Some((later, _)) =
-                        Self::with_scm_loop_inline(self.re, input, *stop, 1, 1, dir, loop_ip)
-                    else {
+                    let Some((later, _)) = Self::with_scm_loop_inline(
+                        self.re,
+                        input,
+                        &mut { *stop },
+                        1,
+                        1,
+                        dir,
+                        loop_ip,
+                    ) else {
                         self.pop_backtrack();
                         continue;
                     };
@@ -1026,6 +1069,8 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
                         // Note we may be in the capture group we are examining, e.g. /(abc\1)/.
                         let matched;
                         if let Some(orig_range) = cg.as_range() {
+                            self.charge_walk(orig_range.end - orig_range.start);
+
                             if icase {
                                 matched = matchers::backref_icase(input, dir, orig_range, &mut pos);
                             } else {
